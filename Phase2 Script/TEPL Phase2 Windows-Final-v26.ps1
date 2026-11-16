@@ -871,6 +871,204 @@ function Uninstall-NetskopeAgent {
 }
 # --- End inlined Netskope functions ---------------------------------------
 
+# --- Trend Micro Web Security (TMWS) Enforcement Agent functions - new in v26 ---
+#
+# New in v26: the customer confirmed roughly 4,000 of the ~16,000 migrated
+# users run Trend Micro Web Security (TMWS) Enforcement Agent instead of
+# Netskope as their fallback security client - never both on the same
+# machine. This adds detection + uninstall for TMWS, following the exact
+# same structure already proven for Netskope (presence check, GP-connected
+# safety gate, password-protected MSI uninstall, poll-based removal
+# verification) rather than inventing a new pattern.
+#
+# Confirmed from a real TMWS-installed machine (2026-11-16):
+# - DisplayName: "Trend Micro Web Security Enforcement Agent", v3.4.4303
+# - UninstallString: MsiExec.exe /X{D26EF4DB-26B1-2303-0104-0D32667DA0FB}
+#   (MSI-based - the product code below is NOT hardcoded from this one
+#   machine; it's extracted dynamically from the registry the same way
+#   Netskope's product code is, since different builds/versions across
+#   4,000 machines will have different product codes)
+# - InstallLocation: C:\Program Files (x86)\Trend Micro\TMWS Enforcement Agent\
+# - Services: TMWSLocalProxySvc (the local proxy enforcement service) and
+#   TMWSSvc
+# - A manual uninstall test confirmed a password IS required: accepting the
+#   standard Windows Installer "Are you sure you want to uninstall this
+#   product?" confirmation leads to a second, TMWS-specific dialog that
+#   demands a password before the removal actually proceeds - the same
+#   tamper-protection concept as Netskope's disable password, just surfaced
+#   through a custom MSI dialog instead of always requiring a command-line
+#   property.
+#
+# NEEDS CONFIRMATION: the exact MSI property name the password needs to be
+# passed as on the command line for a silent (/quiet) uninstall to pick it
+# up instead of showing that dialog. Defaulted to PASSWORD= below, matching
+# both Netskope's confirmed property name and Trend Micro's own
+# publicly-documented convention for silently uninstalling OfficeScan/Apex
+# One Security Agent with its uninstallation password
+# (msiexec /x {GUID} PASSWORD=<password> /qn) - TMWS shares the same
+# vendor's MSI tooling, so this is a reasoned default, not a guess pulled
+# from nowhere, but it has not yet been confirmed against TMWS specifically
+# via a real verbose MSI log (/L*v). The actual password below is a
+# placeholder the customer will update once confirmed - re-running with the
+# correct property name (if PASSWORD= turns out to be wrong) only requires
+# changing the one line in Invoke-TMWSUninstaller that builds $arguments.
+function Get-TMWSUninstallInfo {
+    $uninstallKeys = @(
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
+        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
+    )
+
+    foreach ($keyPath in $uninstallKeys) {
+        $entries = Get-ItemProperty -Path $keyPath -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -like "*Trend Micro Web Security*" -or $_.DisplayName -like "*TMWS*" }
+
+        if ($entries) {
+            return $entries | Select-Object -First 1
+        }
+    }
+
+    return $null
+}
+
+# Confirmed real install folder from a live TMWS-installed machine, used as
+# an installer-version-agnostic fallback presence check - not tied to a
+# specific product code, which varies by version.
+$script:TMWSInstallFolder = "C:\Program Files (x86)\Trend Micro\TMWS Enforcement Agent"
+
+# Returns $true if a TMWS Enforcement Agent entry can still be found on the
+# machine. Deliberately does not check for the separate Apex One Security
+# Agent product also seen on real machines - the customer confirmed only
+# TMWS should be touched by this script; Apex One is explicitly out of
+# scope and must be left alone.
+function Test-TMWSInstalled {
+    $info = Get-TMWSUninstallInfo
+    return ($null -ne $info) -or (Test-Path -Path $script:TMWSInstallFolder)
+}
+
+# Polls until TMWS is confirmed removed or the wait window expires, same
+# reasoning as Wait-ForNetskopeRemoved: a successful (exit code 0) msiexec
+# uninstall does not guarantee the product's own on-disk cleanup has
+# finished by the time msiexec.exe returns.
+function Wait-ForTMWSRemoved {
+    param (
+        [int]$MaxWaitSeconds = 90,
+        [int]$PollIntervalSeconds = 15
+    )
+
+    $elapsed = 0
+    while ($elapsed -le $MaxWaitSeconds) {
+        if (-not (Test-TMWSInstalled)) {
+            return $true
+        }
+        Start-Sleep -Seconds $PollIntervalSeconds
+        $elapsed += $PollIntervalSeconds
+    }
+
+    return -not (Test-TMWSInstalled)
+}
+
+# Stops the TMWS services before attempting the uninstall. Unlike Netskope's
+# stAgentSvc (whose security descriptor denies even Administrators from
+# opening/stopping it - confirmed via `sc sdshow`), a real `sc sdshow
+# TMWSLocalProxySvc` on a live machine showed SYSTEM and local Administrators
+# both have explicit start/stop rights, so this is expected to actually
+# succeed here rather than being a best-effort step that's expected to fail.
+function Stop-TMWSServices {
+    $serviceNames = @("TMWSLocalProxySvc", "TMWSSvc")
+    $allStopped = $true
+
+    foreach ($serviceName in $serviceNames) {
+        $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+        if ($service) {
+            try {
+                Stop-Service -Name $serviceName -Force -ErrorAction Stop
+                Write-Log "Stopped service: $serviceName"
+            } catch {
+                $allStopped = $false
+                Write-Log "Could not stop service $serviceName : $_"
+            }
+        }
+    }
+
+    return $allStopped
+}
+
+# Runs the TMWS uninstaller once, with the configured password, and returns
+# its exit code. See the NEEDS CONFIRMATION note above this section for why
+# PASSWORD= is the property used here.
+function Invoke-TMWSUninstaller {
+    param (
+        [string]$UninstallString,
+        [string]$TMWSDisablePassword
+    )
+
+    $productCode = [regex]::Match($UninstallString, "\{[0-9A-Fa-f\-]+\}").Value
+    $arguments = "/x `"$productCode`""
+
+    if (-not [string]::IsNullOrWhiteSpace($TMWSDisablePassword)) {
+        $arguments += " PASSWORD=`"$TMWSDisablePassword`""
+    }
+
+    $arguments += " /quiet /norestart"
+
+    Write-Log "Running MSI uninstall: msiexec.exe $arguments"
+    $proc = Start-Process msiexec.exe -ArgumentList $arguments -Wait -PassThru
+    return $proc.ExitCode
+}
+
+# Uninstalls the TMWS Enforcement Agent. Mirrors Uninstall-NetskopeAgent's
+# structure exactly: stop services first (best-effort, not required to
+# succeed), confirm it's actually installed, find the real uninstall entry,
+# require a password be configured before attempting (a blank/placeholder
+# password is expected to fail against the real tenant password, same as
+# it would for Netskope), then verify removal rather than trusting the
+# exit code alone.
+function Uninstall-TMWSAgent {
+    param (
+        [string]$TMWSDisablePassword
+    )
+
+    try {
+        Write-Log "Attempting to uninstall Trend Micro Web Security (TMWS) Enforcement Agent..."
+        Stop-TMWSServices | Out-Null
+
+        if (-not (Test-TMWSInstalled)) {
+            Write-Log "TMWS Enforcement Agent was not found on this machine. Nothing to uninstall."
+            return
+        }
+
+        $uninstallInfo = Get-TMWSUninstallInfo
+
+        if (-not $uninstallInfo) {
+            Write-Log "TMWS appears to be installed (found $script:TMWSInstallFolder) but no registry uninstall entry could be found, so an automated uninstall command cannot be determined. Manual removal or an action from the Trend Micro admin console is required."
+            return
+        }
+
+        Write-Log "Found TMWS entry: $($uninstallInfo.DisplayName) ($($uninstallInfo.DisplayVersion))"
+        $uninstallString = $uninstallInfo.UninstallString
+
+        if ([string]::IsNullOrWhiteSpace($TMWSDisablePassword)) {
+            Write-Log "No TMWS uninstall password is configured, and a manual test confirmed a password is required - an uninstall attempt without one cannot succeed. Set `$tmwsDisablePassword before re-running."
+            return
+        }
+
+        Write-Log "Attempting uninstall with the configured TMWS password."
+        $exitCode = Invoke-TMWSUninstaller -UninstallString $uninstallString -TMWSDisablePassword $TMWSDisablePassword
+        $removed = Wait-ForTMWSRemoved
+
+        if ($exitCode -eq 0 -and $removed) {
+            Write-Log "TMWS Enforcement Agent uninstalled successfully."
+            return
+        }
+
+        Write-Log "Uninstall did not remove TMWS (exit code: $exitCode). This could mean the configured password is a placeholder/incorrect (expected until the real tenant password is confirmed and set), the PASSWORD= property name needs correcting once confirmed via a real verbose MSI log, or removal requires an action from the Trend Micro admin console."
+    } catch {
+        Write-Log "Error uninstalling TMWS Enforcement Agent: $_"
+        exit 1
+    }
+}
+# --- End inlined TMWS functions --------------------------------------------
+
 # Main script execution
 if (-not (Test-Administrator)) {
     $scriptPath = $MyInvocation.MyCommand.Path
@@ -903,6 +1101,15 @@ $preLogonMachineCertPassword = "123456789"
 # is confirmed connected (production decision), or "Disable" to stop and
 # disable it without removing it instead.
 $netskopeAction = "Uninstall"
+
+# Real TMWS tenant uninstall password - NEEDS CONFIRMATION. This is a
+# placeholder; the customer confirmed (2026-11-16) they'll update it once
+# the real password is confirmed from the Trend Micro admin console. Left
+# blank/wrong on purpose for now - Uninstall-TMWSAgent will attempt the
+# uninstall, it's expected to fail against the real tenant password, and
+# that's fine: the script still correctly detects TMWS and tries, exactly
+# the same non-destructive-on-failure behavior already proven for Netskope.
+$tmwsDisablePassword = "PLACEHOLDER-UPDATE-ME"
 
 # Real Netskope tenant disable/uninstall password, provided by the
 # customer. Tamper protection is confirmed enabled for this tenant, so
@@ -942,9 +1149,9 @@ Install-GlobalProtect -GlobalProtectInstallerPath $GlobalProtectInstallerPath -p
 # no running client at all.
 Start-GlobalProtectClientForUser | Out-Null
 
-# Only touch Netskope once GlobalProtect is confirmed connected. If we
-# can't confirm it, leave Netskope alone so the user keeps a working
-# fallback connection.
+# Only touch Netskope/TMWS once GlobalProtect is confirmed connected. If we
+# can't confirm it, leave whichever one is present alone so the user keeps
+# a working fallback connection.
 #
 # Wait window raised from the 120s default to 300s (5 minutes): 120s is
 # comfortable for certificate-based auto-connect, but is not necessarily
@@ -952,16 +1159,30 @@ Start-GlobalProtectClientForUser | Out-Null
 # possible MFA) before the tunnel comes up. This has not yet been
 # confirmed against the customer's actual auth flow, so the longer window
 # is the safer default until that is verified on real hardware.
+#
+# New in v26: branches on which fallback security client is actually
+# present - the customer confirmed every migrated machine has either
+# Netskope or Trend Micro Web Security (TMWS), never both, so this is a
+# simple either/or check, not a combined/simultaneous handling path.
+# Netskope is checked first only because it's the already-proven,
+# longer-running path; the order has no other significance since the two
+# are mutually exclusive in practice.
 if (Test-GlobalProtectConnected -MaxWaitSeconds 300 -PollIntervalSeconds 10) {
-    if ($netskopeAction -eq "Disable") {
-        Disable-NetskopeAgent
+    if (Test-NetskopeInstalled) {
+        if ($netskopeAction -eq "Disable") {
+            Disable-NetskopeAgent
+        } else {
+            Uninstall-NetskopeAgent -NetskopeDisablePassword $netskopeDisablePassword
+        }
+    } elseif (Test-TMWSInstalled) {
+        Uninstall-TMWSAgent -TMWSDisablePassword $tmwsDisablePassword
     } else {
-        Uninstall-NetskopeAgent -NetskopeDisablePassword $netskopeDisablePassword
+        Write-Log "Neither Netskope nor Trend Micro Web Security (TMWS) Enforcement Agent was found on this machine. Nothing to disable/uninstall."
     }
 } else {
-    Write-Log "Skipping Netskope disable/uninstall because GlobalProtect connectivity could not be verified. Netskope remains active as a fallback. Re-run this script once GlobalProtect is confirmed connected."
+    Write-Log "Skipping Netskope/TMWS disable/uninstall because GlobalProtect connectivity could not be verified. The existing security client remains active as a fallback. Re-run this script once GlobalProtect is confirmed connected."
 }
 
 # Final notification to the user
-Write-Log "Installation of the Prisma Access Global Protect agent is now complete. Netskope handling ran only if GlobalProtect connectivity was verified - see log above for the outcome."
-Write-Output "Installation of the Prisma Access Global Protect agent is now complete. Netskope handling ran only if GlobalProtect connectivity was verified - see log above for the outcome."
+Write-Log "Installation of the Prisma Access Global Protect agent is now complete. Netskope/TMWS handling ran only if GlobalProtect connectivity was verified - see log above for the outcome."
+Write-Output "Installation of the Prisma Access Global Protect agent is now complete. Netskope/TMWS handling ran only if GlobalProtect connectivity was verified - see log above for the outcome."
