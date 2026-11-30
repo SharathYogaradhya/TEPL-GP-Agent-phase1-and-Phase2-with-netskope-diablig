@@ -1102,14 +1102,27 @@ $preLogonMachineCertPassword = "123456789"
 # disable it without removing it instead.
 $netskopeAction = "Uninstall"
 
-# Real TMWS tenant uninstall password - NEEDS CONFIRMATION. This is a
-# placeholder; the customer confirmed (2026-11-16) they'll update it once
-# the real password is confirmed from the Trend Micro admin console. Left
-# blank/wrong on purpose for now - Uninstall-TMWSAgent will attempt the
-# uninstall, it's expected to fail against the real tenant password, and
-# that's fine: the script still correctly detects TMWS and tries, exactly
-# the same non-destructive-on-failure behavior already proven for Netskope.
-$tmwsDisablePassword = "PLACEHOLDER-UPDATE-ME"
+# Real TMWS tenant uninstall password, confirmed by the customer
+# (2026-11-30). Deliberately assigned with SINGLE quotes, not double -
+# PowerShell performs variable interpolation inside double-quoted strings,
+# and this password contains "$3" (from "$321"), which PowerShell parses
+# as an attempted variable reference ($3). Verified directly: assigning
+# this exact password with double quotes silently truncates it to
+# "Trend!" (the "321" vanishes with no error at all), which would have
+# made every uninstall attempt silently fail with a wrong password and no
+# indication why. Single quotes suppress all interpolation, preserving the
+# password byte-for-byte. Confirmed safe to interpolate elsewhere (e.g.
+# into the msiexec argument string in Invoke-TMWSUninstaller) once it's
+# already stored correctly in this variable - that's a different kind of
+# string expansion (substituting the variable's current value, not
+# re-scanning its contents for more $ sequences), so no further quoting
+# concerns there.
+#
+# The MSI property name this gets passed as (PASSWORD=) is still the
+# reasoned-default/NEEDS CONFIRMATION state described where
+# Invoke-TMWSUninstaller is defined - only the password value itself is
+# now confirmed real, not that property name.
+$tmwsDisablePassword = 'Trend$321!'
 
 # Real Netskope tenant disable/uninstall password, provided by the
 # customer. Tamper protection is confirmed enabled for this tenant, so

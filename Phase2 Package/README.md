@@ -1,13 +1,13 @@
 # Phase2 Package
 
-Self-contained deployment package for Phase2 (certificates + GlobalProtect + Portal/Prelogon auto-connect config + Netskope/Trend Micro Web Security uninstall once GlobalProtect is confirmed connected). Uses `TEPL Phase2 Windows-Final-v26.ps1`, the current latest version. Fully self-contained: the `GlobalProtect64.msi` installer is bundled in already, and both the Netskope and Trend Micro logic are inlined directly into the script — no separate functions files to place.
+Self-contained deployment package for Phase2 (certificates + GlobalProtect + Portal/Prelogon auto-connect config + Netskope/Trend Micro Web Security uninstall once GlobalProtect is confirmed connected). Uses `TEPL Phase2 Windows-Final-v27.ps1`, the current latest version. Fully self-contained: the `GlobalProtect64.msi` installer is bundled in already, and both the Netskope and Trend Micro logic are inlined directly into the script — no separate functions files to place.
 
-**v24 fixes a critical safety-gate bug that let Netskope be uninstalled with no working GlobalProtect connection, v25 fixes a real regression that broke GlobalProtect's zero-click auto-connect, and v26 adds detection + uninstall support for Trend Micro Web Security (TMWS) Enforcement Agent — read all three "New in" sections below before deploying any earlier version.**
+**v24 fixes a critical safety-gate bug that let Netskope be uninstalled with no working GlobalProtect connection, v25 fixes a real regression that broke GlobalProtect's zero-click auto-connect, v26 adds detection + uninstall support for Trend Micro Web Security (TMWS) Enforcement Agent, and v27 sets the real TMWS password while fixing a real PowerShell quoting bug that would have silently corrupted it — read all four "New in" sections below before deploying any earlier version.**
 
 ## Deployment
 
 1. Copy this entire `Phase2 Package` folder anywhere on the target machine — **the folder can be named or placed anything**, it no longer has to be `C:\PaloAlto Package\`. The script finds its own certs/MSI relative to its own location (`$PSScriptRoot`), not a hardcoded path.
-2. Run `Phase2 Script\TEPL Phase2 Windows-Final-v26.ps1` as Administrator.
+2. Run `Phase2 Script\TEPL Phase2 Windows-Final-v27.ps1` as Administrator.
 3. Watch progress / verify success in `Installation Logs\PANW-Phase2-Logs.txt` (created inside this same folder).
 
 Netskope or TMWS (whichever is actually present — the customer confirmed a machine never has both) is only disabled/uninstalled once the script confirms GlobalProtect is actually connected (PanGPS running + tunnel adapter up + tunnel IP in `10.173.0.0/16`), waiting up to 5 minutes for that to happen (300 seconds, polling every 10s) to allow time for an interactive SSO/MFA login if the portal requires one. If that can't be confirmed within that window, the existing security client is left untouched and the script says so in the log — re-run once GlobalProtect connects.
@@ -29,8 +29,14 @@ After each uninstall attempt, it also polls for up to 90 seconds to confirm the 
 ├── Installation Logs\
 │   └── PANW-Phase2-Logs.txt       (created by the script on first run)
 └── Phase2 Script\
-    └── TEPL Phase2 Windows-Final-v26.ps1
+    └── TEPL Phase2 Windows-Final-v27.ps1
 ```
+
+**New in v27 — sets the real TMWS password, and fixes a real PowerShell quoting bug found while doing it:** the customer confirmed the real TMWS tenant uninstall password (`Trend$321!`), replacing v26's placeholder. Assigning it with the straightforward `$tmwsDisablePassword = "Trend$321!"` (double quotes) would have been a real, silent bug: PowerShell performs variable interpolation inside double-quoted strings, and this password contains `$3` (from `$321`) — verified directly that this gets parsed as an attempted variable reference to a nonexistent `$3`, silently collapsing to nothing and truncating the password to `Trend!` (length 6 instead of 10), with no error of any kind. Every uninstall attempt would have silently used the wrong password forever, with nothing in the logs pointing at why.
+
+Fixed by assigning it with single quotes instead (`$tmwsDisablePassword = 'Trend$321!'`), which suppress all interpolation and preserve the value byte-for-byte — verified directly against the real file. Also verified that once the password is correctly held in the variable, interpolating it elsewhere (e.g. into the msiexec argument string inside `Invoke-TMWSUninstaller`) is safe and doesn't re-trigger the same bug — that's a different kind of expansion (substituting the variable's already-correct value, not re-scanning its contents for more `$` sequences). Ran the real, unmodified `Invoke-TMWSUninstaller` function with this exact line from the file and confirmed the final command is `msiexec.exe /x "{GUID}" PASSWORD="Trend$321!" /quiet /norestart` — the password arrives intact.
+
+**Still NEEDS CONFIRMATION**: the exact MSI property name (`PASSWORD=`, a reasoned default per the v26 section below, not yet confirmed specifically for TMWS). Setting the real password doesn't by itself confirm that property name is correct — if a real uninstall attempt still fails with this password in place, the property name is the next thing to check (e.g. via a real verbose MSI log).
 
 **New in v26 — adds Trend Micro Web Security (TMWS) Enforcement Agent detection + uninstall:** the customer confirmed roughly 4,000 of the ~16,000 migrated users run Trend Micro Web Security (TMWS) Enforcement Agent instead of Netskope as their fallback security client — never both on the same machine. v26 adds a second, mutually-exclusive branch alongside the existing Netskope handling: `if (Netskope installed) { existing Netskope logic } elseif (TMWS installed) { new TMWS logic } else { nothing to do }`, all still gated behind the same `Test-GlobalProtectConnected` safety check already proven for Netskope — TMWS is only touched once GlobalProtect is confirmed connected, exactly the same requirement the customer confirmed applies here too.
 
@@ -89,7 +95,7 @@ While fixing this, `Install-GlobalProtect` was also brought up to the same stand
 
 Installs the GlobalProtect Prelogon Root CA certificate (`TEPL-PreLogon-CA.pem`, to the Trusted Root store) and the Prelogon Machine certificate (`TEPL-PreLogon-MachineCert.pfx`, to the Personal "My" store at both LocalMachine and CurrentUser) needed for Prelogon machine-certificate authentication. GlobalProtect fetches the cert from the machine (LocalMachine) store during the prelogon stage. The Machine cert must be a `.pfx` — a combined cert+encrypted-key `.pem` export was tested directly against this script's own certificate-loading code and loaded with `HasPrivateKey = False` (no error, but the private key silently dropped), so a plain `.pem`/`.der` export cannot be used for it.
 
-This package carries a copy of `Phase2 Script/TEPL Phase2 Windows-Final-v26.ps1` at the repo root — that original file is never modified. If a future version becomes the recommended one, update the copy in this package rather than editing v26 in place.
+This package carries a copy of `Phase2 Script/TEPL Phase2 Windows-Final-v27.ps1` at the repo root — that original file is never modified. If a future version becomes the recommended one, update the copy in this package rather than editing v27 in place.
 
 ## Getting a click-free GlobalProtect connection
 
